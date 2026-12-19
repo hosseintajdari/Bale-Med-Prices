@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { politeFetch, resetPolitenessForTest } from "./http.ts";
 import { buildQueries, extractUrls } from "./google-discovery.ts";
 import { hitFromApiItem } from "./torob-adapter.ts";
-import { parseRows, matchScore } from "./delgarm-adapter.ts";
+import { DelgarmAdapter, parseRows, matchScore } from "./delgarm-adapter.ts";
 import { aggregatorService } from "./aggregator-service.ts";
 import { tomanToRial, RateLimitedError } from "./types.ts";
 
@@ -85,4 +85,57 @@ test("aggregatorService.searchWeb rejects too-short queries without network", as
 
 test("aggregatorService exposes the registered adapter names", () => {
   assert.deepEqual(aggregatorService.adapterNames, ["torob", "delgarm"]);
+});
+
+
+test("delgarm skips repeated empty discovery but keeps direct search, then recovers", async () => {
+  let now = 100;
+  let discoveries = 0;
+  let directSearches = 0;
+  let recover = false;
+  const adapter = new DelgarmAdapter({
+    now: () => now,
+    discoverPages: async () => {
+      discoveries++;
+      return recover ? ["https://www.delgarm.com/prices-list/recovered/"] : [];
+    },
+    fetchText: async (url) => {
+      if (url.includes("?s=")) {
+        directSearches++;
+        return '<a href="/prices-list/direct/">direct candidate</a>';
+      }
+      if (url.includes("/prices-list/")) {
+        return '<td class="price_title">شربت زینک</td><td><span>1000</span></td>';
+      }
+      assert.equal(url, "https://www.delgarm.com");
+      return "";
+    },
+  });
+  for (let i = 0; i < 5; i++) {
+    const hits = await adapter.search("شربت زینک");
+    assert.equal(hits[0].priceRial, 10000);
+    assert.ok(hits[0].crawledAt);
+  }
+  assert.equal(discoveries, 3);
+  assert.equal(directSearches, 5);
+  assert.equal(await adapter.health(), true);
+  assert.equal(discoveries, 3);
+
+  now += 30 * 60 * 1000;
+  recover = true;
+  const hits = await adapter.search("شربت زینک");
+  assert.equal(discoveries, 4);
+  assert.equal(hits[0].url, "https://www.delgarm.com/prices-list/recovered/");
+  await adapter.search("شربت زینک");
+  assert.equal(discoveries, 5);
+});
+
+test("delgarm propagates discovery rate limits without trying another path", async () => {
+  let directRequests = 0;
+  const adapter = new DelgarmAdapter({
+    discoverPages: async () => { throw new RateLimitedError("limited"); },
+    fetchText: async () => { directRequests++; return ""; },
+  });
+  await assert.rejects(() => adapter.search("شربت زینک"), RateLimitedError);
+  assert.equal(directRequests, 0);
 });
