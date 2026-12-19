@@ -1,6 +1,8 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { server } from "./server.ts";
+import { aggregatorService } from "./services/aggregator/aggregator-service.ts";
+import { RateLimitedError } from "./services/aggregator/types.ts";
 
 let baseUrl: string;
 
@@ -37,13 +39,35 @@ test("HTTP server serves static index.html on root path", async () => {
   assert.ok(text.includes("<html") || text.includes("<!DOCTYPE") || text.length > 0);
 });
 
-test("HTTP server handles goods search endpoint", async () => {
-  const response = await fetch(`${baseUrl}/goods/search?q=aspirin`);
+test("HTTP server handles catalog goods search endpoint", async () => {
+  const response = await fetch(`${baseUrl}/goods/search?q=losartan`);
   assert.equal(response.status, 200);
   const data = await response.json();
   assert.ok(data);
   assert.ok("items" in data);
   assert.ok(Array.isArray(data.items));
+  assert.ok(data.items.some((item) => item.id === "g-1003"));
+  assert.equal(response.headers.get("x-search-source"), "catalog");
+});
+
+test("HTTP server returns synthetic web fallback and rate limiting deterministically", async (t) => {
+  const mock = t.mock.method(aggregatorService, "searchWeb", async () => [{
+    productName: "Synthetic web fixture",
+    priceRial: 123000,
+    sourceName: "delgarm",
+    url: "https://example.test/price-fixture",
+    crawledAt: "2026-01-01T00:00:00.000Z",
+  }]);
+  const response = await fetch(`${baseUrl}/goods/search?q=synthetic-unlisted-fixture`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-search-source"), "web-aggregator");
+  const data = await response.json();
+  assert.equal(data.items[0].webSource, true);
+  assert.equal(data.items[0].consumerUnitPrice, 123000);
+  assert.equal(mock.mock.callCount(), 1);
+  mock.mock.mockImplementation(async () => { throw new RateLimitedError("synthetic 429"); });
+  const limited = await fetch(`${baseUrl}/goods/search?q=synthetic-unlisted-fixture`);
+  assert.equal(limited.status, 429);
 });
 
 test("HTTP server handles bot lookup endpoint", async () => {
