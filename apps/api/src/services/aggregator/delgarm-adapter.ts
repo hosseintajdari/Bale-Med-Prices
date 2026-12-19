@@ -23,6 +23,8 @@ import {
 
 const BASE = "https://www.delgarm.com";
 const MATCH_THRESHOLD = 0.55;
+const MAX_EMPTY_DISCOVERIES = 3;
+const DISCOVERY_COOLDOWN_MS = 30 * 60 * 1000;
 
 interface PriceRow {
   name: string;
@@ -99,6 +101,17 @@ async function getText(url: string): Promise<string> {
 
 export class DelgarmAdapter implements SourceAdapter {
   readonly name = "delgarm";
+  private emptyDiscoveryStreak = 0;
+  private discoveryRetryAt = 0;
+  private readonly discoverPages: typeof discover;
+  private readonly fetchText: typeof getText;
+  private readonly now: () => number;
+
+  constructor(deps: { discoverPages?: typeof discover; fetchText?: typeof getText; now?: () => number } = {}) {
+    this.discoverPages = deps.discoverPages ?? discover;
+    this.fetchText = deps.fetchText ?? getText;
+    this.now = deps.now ?? Date.now;
+  }
 
   private async candidatePages(product: string): Promise<string[]> {
     const urls: string[] = [];
@@ -110,20 +123,30 @@ export class DelgarmAdapter implements SourceAdapter {
       }
     };
 
-    // Path 1: web discovery.
-    try {
-      for (const url of await discover(product, { site: "delgarm.com", maxResults: 8 })) {
-        add(url);
+    // Path 1: web discovery. Repeated empty results temporarily suppress only
+    // this discovery path; the direct source search remains available (#54).
+    if (this.now() >= this.discoveryRetryAt) {
+      try {
+        for (const url of await this.discoverPages(product, { site: "delgarm.com", maxResults: 8 })) {
+          add(url);
+        }
+      } catch (error) {
+        if (error instanceof RateLimitedError) {
+          throw error;
+        }
       }
-    } catch (error) {
-      if (error instanceof RateLimitedError) {
-        throw error;
+      if (urls.length > 0) {
+        this.emptyDiscoveryStreak = 0;
+        this.discoveryRetryAt = 0;
+      } else if (++this.emptyDiscoveryStreak >= MAX_EMPTY_DISCOVERIES) {
+        this.discoveryRetryAt = this.now() + DISCOVERY_COOLDOWN_MS;
+        this.emptyDiscoveryStreak = 0;
       }
     }
 
     // Path 2: delgarm's own internal search.
     try {
-      const html = await getText(`${BASE}/?s=${encodeURIComponent(product.trim())}`);
+      const html = await this.fetchText(`${BASE}/?s=${encodeURIComponent(product.trim())}`);
       const pattern = /href="([^"]*?\/prices-list\/[^"]*)"/g;
       let match: RegExpExecArray | null;
       while ((match = pattern.exec(html)) !== null) {
@@ -145,7 +168,7 @@ export class DelgarmAdapter implements SourceAdapter {
     for (const page of await this.candidatePages(product)) {
       let rows: PriceRow[];
       try {
-        rows = parseRows(await getText(page));
+        rows = parseRows(await this.fetchText(page));
       } catch (error) {
         if (error instanceof RateLimitedError) {
           throw error;
@@ -184,7 +207,8 @@ export class DelgarmAdapter implements SourceAdapter {
 
   async health(): Promise<boolean> {
     try {
-      await this.search("__healthcheck__");
+      // Liveness only: a synthetic no-match query must not trip the breaker.
+      await this.fetchText(BASE);
       return true;
     } catch {
       return false;
